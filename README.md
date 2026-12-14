@@ -21,6 +21,11 @@ Currently supported:
 - Vertica
 - Materialize
 - CloudSQL
+- Couchbase (N1QL)
+
+Couchbase connections use the cluster port (`https://user:password@host:18091`) or the query service (`http://user:password@host:8093`, TLS port `18093`). `n1ql://` and `n1qls://` are accepted as aliases of `http://` and `https://`. Extra query parameters, such as `network=external`, are passed through to the Couchbase client.
+
+The username is sent as `local:<user>` unless it already contains a domain (`external:user`). Metric columns may be numbers or numeric strings. A query timeout of 30s is applied.
 
 
 What does it look like?

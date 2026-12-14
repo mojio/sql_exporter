@@ -1,7 +1,6 @@
 package main
 
 import (
-	"encoding/json"
 	"fmt"
 	"strconv"
 	"strings"
@@ -32,7 +31,7 @@ func (q *Query) Run(conn *connection) error {
 	}
 	// execute query
 	now := time.Now()
-	rows, err := conn.conn.Queryx(q.Query)
+	rows, err := conn.queryx(q.Query)
 	if err != nil {
 		failedScrapes.WithLabelValues(conn.driver, conn.host, conn.database, conn.user, q.jobName, q.Name).Set(1.0)
 		failedQueryCounter.WithLabelValues(q.jobName, q.Name).Inc()
@@ -105,7 +104,7 @@ func (q *Query) RunIterator(conn *connection, ph string, ivs []string, il string
 	metrics := make([]prometheus.Metric, 0, len(q.metrics))
 	updated := 0
 	for _, iv := range ivs {
-		rows, err := conn.conn.Queryx(q.ReplaceIterator(ph, iv))
+		rows, err := conn.queryx(q.ReplaceIterator(ph, iv))
 		if err != nil {
 			failedScrapes.WithLabelValues(conn.driver, conn.host, conn.database, conn.user, q.jobName, q.Name).Set(1.0)
 			failedQueryCounter.WithLabelValues(q.jobName, q.Name).Inc()
@@ -195,10 +194,8 @@ func (q *Query) updateMetrics(conn *connection, res map[string]interface{}, iv s
 
 // updateMetrics parses a single row and returns a const metric
 func (q *Query) updateMetric(conn *connection, res map[string]interface{}, valueName string, iv string, il string) (prometheus.Metric, error) {
-	//level.Debug(q.log).Log("msg", "Updating metric", "valueName", valueName, "res", res)
 	var value float64
 	if i, ok := res[valueName]; ok {
-		//level.Debug(q.log).Log("msg", "Value type", "type", fmt.Sprintf("%T", i), "valueName", valueName)
 		switch f := i.(type) {
 		case int:
 			value = float64(f)
@@ -218,41 +215,32 @@ func (q *Query) updateMetric(conn *connection, res map[string]interface{}, value
 			value = float64(f)
 		case []uint8:
 			if conn.driver == "n1ql" {
-				var jsonData map[string]interface{}
-				// First try to parse as float
-				if val, err := strconv.ParseFloat(string(f), 64); err == nil {
-					value = val
-				} else {
-					// If float parsing fails, try JSON parsing
-					//level.Debug(q.log).Log("msg", "Parsing JSON data", "data", string(f), "valueField", valueName)
-					if err := json.Unmarshal(f, &jsonData); err == nil {
-						if v, ok := jsonData[valueName]; ok {
-							switch vt := v.(type) {
-							case float64:
-								value = vt
-							case int:
-								value = float64(vt)
-							default:
-								return nil, fmt.Errorf("JSON field '%s' must be numeric, got %T", valueName, v)
-							}
-						} else {
-							return nil, fmt.Errorf("JSON does not contain field '%s'", valueName)
-						}
-					}
+				var err error
+				value, err = n1qlFloat(f, valueName)
+				if err != nil {
+					return nil, err
 				}
 			} else {
 				val, err := strconv.ParseFloat(string(f), 64)
 				if err != nil {
-					return nil, fmt.Errorf("column '%s' must be type float or JSON with numeric field, is '%T' (val: %s)", valueName, i, f)
+					return nil, fmt.Errorf("column '%s' must be type float, is '%T' (val: %s)", valueName, i, f)
 				}
 				value = val
 			}
 		case string:
-			val, err := strconv.ParseFloat(f, 64)
-			if err != nil {
-				return nil, fmt.Errorf("column '%s' must be type float, is '%T' (val: %s)", valueName, i, f)
+			if conn.driver == "n1ql" {
+				var err error
+				value, err = n1qlFloat([]byte(f), valueName)
+				if err != nil {
+					return nil, err
+				}
+			} else {
+				val, err := strconv.ParseFloat(f, 64)
+				if err != nil {
+					return nil, fmt.Errorf("column '%s' must be type float, is '%T' (val: %s)", valueName, i, f)
+				}
+				value = val
 			}
-			value = val
 		default:
 			return nil, fmt.Errorf("column '%s' must be type float, is '%T' (val: %s)", valueName, i, f)
 		}
@@ -281,17 +269,14 @@ func (q *Query) updateMetric(conn *connection, res map[string]interface{}, value
 		if i, ok := res[label]; ok {
 			switch str := i.(type) {
 			case string:
-				lv = str
+				if conn.driver == "n1ql" {
+					lv = n1qlLabel([]byte(str), label)
+				} else {
+					lv = str
+				}
 			case []uint8:
 				if conn.driver == "n1ql" {
-					// For N1QL, treat as JSON containing a single scalar string
-					var jsonStr string
-					//level.Debug(q.log).Log("msg", "Parsing JSON data", "data", string(str), "label", label)
-					if err := json.Unmarshal(str, &jsonStr); err != nil {
-						lv = string(str) // Fallback to raw string if not valid JSON
-					} else {
-						lv = jsonStr
-					}
+					lv = n1qlLabel(str, label)
 				} else {
 					lv = string(str)
 				}

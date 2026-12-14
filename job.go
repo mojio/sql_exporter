@@ -2,6 +2,9 @@ package main
 
 import (
 	"context"
+	"crypto/rsa"
+	"crypto/x509"
+	"encoding/pem"
 	"fmt"
 	"net/url"
 	"os"
@@ -9,9 +12,6 @@ import (
 	"strconv"
 	"strings"
 	"time"
-	"crypto/rsa"
-	"crypto/x509"
-	"encoding/pem"
 
 	_ "github.com/ClickHouse/clickhouse-go/v2" // register the ClickHouse driver
 	"github.com/cenkalti/backoff"
@@ -31,7 +31,6 @@ import (
 
 	"github.com/aws/aws-sdk-go/aws/session"
 	"github.com/aws/aws-sdk-go/service/rds/rdsutils"
-	go_n1ql "github.com/couchbase/go_n1ql" // register the N1QL driver
 )
 
 var (
@@ -348,11 +347,10 @@ func (j *Job) updateConnections() {
 				}
 			}
 
-			// N1QL support: recognize n1ql:// or http(s)://host:8093 as N1QL
-			if strings.HasPrefix(conn, "n1ql://") || strings.HasPrefix(conn, "http://") || strings.HasPrefix(conn, "https://") {
-				u, err := url.Parse(conn)
+			if dsn, ok := n1qlDSN(conn); ok {
+				u, err := url.Parse(dsn)
 				if err != nil {
-					level.Error(j.log).Log("msg", "Failed to parse N1QL URL", "url", conn, "err", err)
+					level.Error(j.log).Log("msg", "Failed to parse N1QL URL", "url", redactURL(conn), "err", err)
 					continue
 				}
 				user := ""
@@ -361,21 +359,20 @@ func (j *Job) updateConnections() {
 					user = u.User.Username()
 					password, _ = u.User.Password()
 				}
-				database := strings.TrimPrefix(u.Path, "/")
-				// For N1QL, the host is the host:port of the query service
-				newConn := &connection{
-					conn:     nil,
-					url:      conn,
-					driver:   "n1ql",
-					host:     u.Host,
-					database: database,
-					user:     user,
+				creds, err := n1qlCreds(user, password)
+				if err != nil {
+					level.Error(j.log).Log("msg", "Failed to encode N1QL credentials", "url", redactURL(conn), "err", err)
+					continue
 				}
-				j.conns = append(j.conns, newConn)
-
-				ac := []byte(fmt.Sprintf(`[{"user": "local:%s", "pass": "%s"}]`, user, password))
-				go_n1ql.SetQueryParams("creds", string(ac))
-				go_n1ql.SetQueryParams("timeout", "30s")
+				j.conns = append(j.conns, &connection{
+					conn:      nil,
+					url:       dsn,
+					driver:    "n1ql",
+					host:      u.Host,
+					database:  strings.TrimPrefix(u.Path, "/"),
+					user:      user,
+					n1qlCreds: creds,
+				})
 				continue
 			}
 
@@ -433,10 +430,10 @@ func (j *Job) updateConnections() {
 					level.Error(j.log).Log("msg", "Failed to parse Snowflake URL", "url", conn, "err", err)
 					continue
 				}
-			
+
 				queryParams := u.Query()
 				privateKeyPath := os.ExpandEnv(queryParams.Get("private_key_file"))
-			
+
 				cfg := &gosnowflake.Config{
 					Account:  u.Host,
 					User:     u.User.Username(),
@@ -444,7 +441,7 @@ func (j *Job) updateConnections() {
 					Database: queryParams.Get("database"),
 					Schema:   queryParams.Get("schema"),
 				}
-			
+
 				if privateKeyPath != "" {
 					// RSA key auth
 					keyBytes, err := os.ReadFile(privateKeyPath)
@@ -452,13 +449,13 @@ func (j *Job) updateConnections() {
 						level.Error(j.log).Log("msg", "Failed to read private key file", "path", privateKeyPath, "err", err)
 						continue
 					}
-			
+
 					keyBlock, _ := pem.Decode(keyBytes)
 					if keyBlock == nil {
 						level.Error(j.log).Log("msg", "Failed to decode PEM block", "path", privateKeyPath)
 						continue
 					}
-			
+
 					var privateKey *rsa.PrivateKey
 					if parsedKey, err := x509.ParsePKCS8PrivateKey(keyBlock.Bytes); err == nil {
 						privateKey, _ = parsedKey.(*rsa.PrivateKey)
@@ -468,16 +465,16 @@ func (j *Job) updateConnections() {
 						level.Error(j.log).Log("msg", "Failed to parse private key", "err", err)
 						continue
 					}
-			
+
 					cfg.Authenticator = gosnowflake.AuthTypeJwt
 					cfg.PrivateKey = privateKey
-			
+
 					dsn, err := gosnowflake.DSN(cfg)
 					if err != nil {
 						level.Error(j.log).Log("msg", "Failed to create Snowflake DSN with RSA", "err", err)
 						continue
 					}
-			
+
 					newConn.snowflakeConfig = cfg
 					newConn.snowflakeDSN = dsn
 					newConn.host = u.Host
@@ -492,20 +489,20 @@ func (j *Job) updateConnections() {
 							cfg.Port = port
 						}
 					}
-			
+
 					dsn, err := gosnowflake.DSN(cfg)
 					if err != nil {
 						level.Error(j.log).Log("msg", "Failed to create Snowflake DSN with password", "err", err)
 						continue
 					}
-			
+
 					newConn.conn, err = sqlx.Open("snowflake", dsn)
 					if err != nil {
 						level.Error(j.log).Log("msg", "Failed to open Snowflake connection", "err", err)
 						continue
 					}
 				}
-			
+
 				j.conns = append(j.conns, newConn)
 				continue
 			}
@@ -542,7 +539,7 @@ func (j *Job) runOnceConnection(conn *connection, done chan int) {
 	// execute iterator SQL
 	if j.Iterator.SQL != "" {
 		level.Debug(j.log).Log("msg", "IteratorSQL", "Query:", j.Iterator.SQL)
-		rows, err := conn.conn.Queryx(j.Iterator.SQL)
+		rows, err := conn.queryx(j.Iterator.SQL)
 		if err != nil {
 			level.Warn(j.log).Log("msg", "Failed to run iterator query", "err", err, "host", conn.host)
 			j.markFailed(conn)
@@ -563,6 +560,9 @@ func (j *Job) runOnceConnection(conn *connection, done chan int) {
 				// we don't have the query name yet.
 				failedQueryCounter.WithLabelValues(j.Name, "").Inc()
 				return
+			}
+			if conn.driver == "n1ql" {
+				value = n1qlScalarString([]byte(value))
 			}
 			ivs = append(ivs, value)
 		}
@@ -674,6 +674,15 @@ func (c *connection) connect(job *Job) error {
 		}
 		return nil
 	}
+	if c.driver == "n1ql" {
+		// Hold the lock across connect, the driver's ping, and StartupSQL.
+		// All three read process-global N1QL credentials.
+		n1qlMu.Lock()
+		defer n1qlMu.Unlock()
+		if err := c.applyN1QLCreds(); err != nil {
+			return err
+		}
+	}
 	if c.driver == "snowflake" {
 		if c.snowflakeDSN != "" {
 			if time.Now().After(c.tokenExpirationTime) {
@@ -683,21 +692,21 @@ func (c *connection) connect(job *Job) error {
 				}
 				c.tokenExpirationTime = time.Now().Add(time.Hour)
 			}
-	
+
 			db, err := sqlx.Open("snowflake", c.snowflakeDSN)
 			if err != nil {
 				return fmt.Errorf("failed to open Snowflake connection: %w (host: %s)", err, c.host)
 			}
-	
+
 			db.SetMaxOpenConns(1)
 			db.SetMaxIdleConns(0)
 			db.SetConnMaxLifetime(30 * time.Minute)
-	
+
 			if err := db.Ping(); err != nil {
 				db.Close()
 				return fmt.Errorf("failed to ping Snowflake: %w (host: %s)", err, c.host)
 			}
-	
+
 			c.conn = db
 			return nil
 		}
@@ -715,6 +724,9 @@ func (c *connection) connect(job *Job) error {
 	}
 	conn, err := sqlx.Connect(c.driver, dsn)
 	if err != nil {
+		if c.driver == "n1ql" {
+			return fmt.Errorf("n1ql connect: %s", redactSecret(err.Error(), urlPassword(dsn)))
+		}
 		return err
 	}
 	// be nice and don't use up too many connections for mere metrics
