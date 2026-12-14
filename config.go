@@ -165,8 +165,12 @@ type connection struct {
 	user                string
 	tokenExpirationTime time.Time
 	iteratorValues      []string
-    	snowflakeConfig *gosnowflake.Config
-    	snowflakeDSN    string
+	snowflakeConfig     *gosnowflake.Config
+	snowflakeDSN        string
+	// n1qlCreds is the Couchbase creds parameter for this connection.
+	// go_n1ql stores query parameters in process-global state, so this value
+	// is installed under n1qlMu immediately before each query.
+	n1qlCreds string
 }
 
 // Query is an SQL query that is executed on a connection

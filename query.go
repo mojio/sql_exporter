@@ -31,7 +31,7 @@ func (q *Query) Run(conn *connection) error {
 	}
 	// execute query
 	now := time.Now()
-	rows, err := conn.conn.Queryx(q.Query)
+	rows, err := conn.queryx(q.Query)
 	if err != nil {
 		failedScrapes.WithLabelValues(conn.driver, conn.host, conn.database, conn.user, q.jobName, q.Name).Set(1.0)
 		failedQueryCounter.WithLabelValues(q.jobName, q.Name).Inc()
@@ -104,7 +104,7 @@ func (q *Query) RunIterator(conn *connection, ph string, ivs []string, il string
 	metrics := make([]prometheus.Metric, 0, len(q.metrics))
 	updated := 0
 	for _, iv := range ivs {
-		rows, err := conn.conn.Queryx(q.ReplaceIterator(ph, iv))
+		rows, err := conn.queryx(q.ReplaceIterator(ph, iv))
 		if err != nil {
 			failedScrapes.WithLabelValues(conn.driver, conn.host, conn.database, conn.user, q.jobName, q.Name).Set(1.0)
 			failedQueryCounter.WithLabelValues(q.jobName, q.Name).Inc()
@@ -214,17 +214,33 @@ func (q *Query) updateMetric(conn *connection, res map[string]interface{}, value
 		case float64:
 			value = float64(f)
 		case []uint8:
-			val, err := strconv.ParseFloat(string(f), 64)
-			if err != nil {
-				return nil, fmt.Errorf("column '%s' must be type float, is '%T' (val: %s)", valueName, i, f)
+			if conn.driver == "n1ql" {
+				var err error
+				value, err = n1qlFloat(f, valueName)
+				if err != nil {
+					return nil, err
+				}
+			} else {
+				val, err := strconv.ParseFloat(string(f), 64)
+				if err != nil {
+					return nil, fmt.Errorf("column '%s' must be type float, is '%T' (val: %s)", valueName, i, f)
+				}
+				value = val
 			}
-			value = val
 		case string:
-			val, err := strconv.ParseFloat(f, 64)
-			if err != nil {
-				return nil, fmt.Errorf("column '%s' must be type float, is '%T' (val: %s)", valueName, i, f)
+			if conn.driver == "n1ql" {
+				var err error
+				value, err = n1qlFloat([]byte(f), valueName)
+				if err != nil {
+					return nil, err
+				}
+			} else {
+				val, err := strconv.ParseFloat(f, 64)
+				if err != nil {
+					return nil, fmt.Errorf("column '%s' must be type float, is '%T' (val: %s)", valueName, i, f)
+				}
+				value = val
 			}
-			value = val
 		default:
 			return nil, fmt.Errorf("column '%s' must be type float, is '%T' (val: %s)", valueName, i, f)
 		}
@@ -253,9 +269,17 @@ func (q *Query) updateMetric(conn *connection, res map[string]interface{}, value
 		if i, ok := res[label]; ok {
 			switch str := i.(type) {
 			case string:
-				lv = str
+				if conn.driver == "n1ql" {
+					lv = n1qlLabel([]byte(str), label)
+				} else {
+					lv = str
+				}
 			case []uint8:
-				lv = string(str)
+				if conn.driver == "n1ql" {
+					lv = n1qlLabel(str, label)
+				} else {
+					lv = string(str)
+				}
 			default:
 				return nil, fmt.Errorf("column '%s' must be type text (string)", label)
 			}
